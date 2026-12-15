@@ -39,8 +39,12 @@ MEMORY_LIST_SELECTOR = (
     ':is(div.size-full > div:nth-child(1) > ul:nth-child(1), '
     f'ul:has(> li {MEMORY_LINK_SELECTOR}))'
 )
+# A date header can be collapsed (button only) or contain a list of memories.
+DATE_GROUP_SELECTOR = ":has(> button.w-full.text-left)"
 MEMORY_ITEM_SELECTOR = (
     f"{MEMORY_LIST_SELECTOR} > li:is(.mb-4, [data-memory-id], :has({MEMORY_LINK_SELECTOR}))"
+    f":not({DATE_GROUP_SELECTOR}), "
+    f"{MEMORY_LIST_SELECTOR} > li{DATE_GROUP_SELECTOR} > div > ul > li"
 )
 MEMORY_CLICK_TARGET_SELECTOR = "div:nth-child(1) > div:nth-child(2) > div:nth-child(1)"
 MEMORY_CLICK_SELECTORS = (
@@ -186,6 +190,8 @@ def render_markdown(record: MemoryRecord) -> str:
     ]
     for section in SECTIONS:
         text = record.sections.get(section.name, "").strip()
+        # Windows clipboard text may already contain CRLF before write_text translates LF.
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         lines.extend([f"## {section.name}", "", text or "_No content copied._", ""])
     return "\n".join(lines).rstrip() + "\n"
 
@@ -775,6 +781,12 @@ def copy_section_text(
         # A valid but empty Notes panel may have zero height.
         scope.first.wait_for(state="attached", timeout=5000)
     if scope.count() == 1:
+        # TwinMind shows a non-selectable editing prompt in an empty Notes panel.
+        if section.name == "Notes" and scope.locator(
+            "p.select-none.pointer-events-none"
+        ).first.is_visible():
+            debug_log(debug, "Notes panel is empty.", logger, event="notes_empty")
+            return ""
         copy = scope.get_by_role("button", name=re.compile(rf"^copy( {section.name})?$", re.I))
         if not copy.count():
             copy = scope.locator(section.copy_selector)
