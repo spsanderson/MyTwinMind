@@ -37,11 +37,19 @@ Complete the Google/TwinMind login in that Chrome window, close Chrome fully, an
 then return to the terminal and press Enter. The scraper will reuse that profile
 for future exports.
 
-Test one memory export with extra logging:
+Test one memory export with extra logging. The scraper opens Notes or Memories,
+selects each section, and uses the clipboard when a copy control is available.
+This can replace your clipboard contents. If copying fails, it reads the visible
+section text.
 
 ```powershell
 python scrape_twinmind_memories.py --limit 1 --debug
 ```
+
+Check the new file in `memories/` for Summary, Transcript, and Notes. The test
+uses the same download ledger as a full export, so the next run skips that link.
+An empty section gets a placeholder. If all three sections are empty, the
+scraper leaves the memory eligible for retry and writes no file.
 
 Export memories to Markdown:
 
@@ -114,6 +122,24 @@ exports, or local ledgers.
 The dedicated Chrome profile lives under `.auth/`, which is ignored by git
 because it can contain sensitive session cookies. Do not keep that profile open
 in Chrome while scraping; Chrome locks active profiles.
+
+### Troubleshooting and verification
+
+- If prompted to sign in, rerun `--login` and complete sign-in in the dedicated
+  Chrome window. A login in your usual browser profile does not carry over.
+- If no rows are found, check that Notes contains memories. Use `--debug` to
+  check which navigation and extraction steps worked. The scraper exits with
+  an error if it finds no rows or failures prevent every download. A run that
+  only encounters previously downloaded links can finish successfully with zero files.
+- To test without a TwinMind account, run the following in PowerShell. The
+  optional Chrome test uses synthetic pages, a simulated clipboard, and
+  temporary files. It requires Google Chrome and Playwright.
+
+```powershell
+$env:TWINMIND_BROWSER_TESTS = "1"
+.\.venv\Scripts\python.exe -m unittest discover
+Remove-Item Env:TWINMIND_BROWSER_TESTS
+```
 
 ## Command reference
 
@@ -306,7 +332,7 @@ record = MemoryRecord(
 | `wait_for_memory_list_change` | `page`, `previous_content: str` | Wait for the memory list text to change after selecting a date. | `wait_for_memory_list_change(page, before)` |
 | `read_clipboard` | `page` | Read browser clipboard text through Playwright. | `text = read_clipboard(page)` |
 | `clear_clipboard` | `page` | Clear browser clipboard text before copying a section. | `clear_clipboard(page)` |
-| `fallback_section_text` | `page`, `tab_selector: str`, `copy_selector: str` | Extract visible section text from the DOM when clipboard copy fails. | `fallback_section_text(page, "#tab-summary", "button.copy")` |
+| `fallback_section_text` | `page`, `tab_selector: str`, `copy_selector: str`, `panel_id: Optional[str] = None` | Extract visible section text from the selected panel when clipboard copy fails. | `fallback_section_text(page, "#tab-summary", "button.copy")` |
 | `copy_section_text` | `page`, `section: SectionSpec`, `debug: bool = False` | Select a section tab, copy it, and fall back to DOM text if needed. | `copy_section_text(page, section, debug=True)` |
 | `scrape_visible_items` | `page`, `database`, `seen`, `output_dir`, `overwrite`, `limit`, `debug`, `written` | Scrape currently visible memories, write Markdown, and update the ledger. | `scrape_visible_items(page, db, set(), Path("memories"), False, 1, True, [])` |
 | `scroll_memory_list` | `page`, `debug: bool = False` | Scroll the TwinMind memory list and report whether it moved. | `moved = scroll_memory_list(page, debug=True)` |
