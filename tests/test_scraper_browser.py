@@ -62,6 +62,33 @@ function showTab(tab) {
 
 @unittest.skipUnless(os.environ.get("TWINMIND_BROWSER_TESTS") == "1", "opt-in Chrome test")
 class BrowserTests(unittest.TestCase):
+    def test_grouped_memories_and_empty_notes(self):
+        _, _, sync_playwright = scraper.import_playwright()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            page = browser.new_page()
+            page.set_content("""
+                <div class="size-full"><div><ul>
+                  <li class="mb-4"><button class="w-full text-left">Today</button>
+                    <div><ul>
+                      <li><div><h3>One</h3></div></li>
+                      <li><div><h3>Two</h3></div></li>
+                    </ul></div>
+                  </li>
+                  <li class="mb-4"><button class="w-full text-left">Earlier</button></li>
+                </ul></div></div>
+                <button id="tab-notes" aria-controls="notes">Notes</button>
+                <div id="notes" role="tabpanel">
+                  <p class="select-none pointer-events-none">Click Edit to start your notes</p>
+                </div>
+            """)
+            rows = page.locator(scraper.MEMORY_ITEM_SELECTOR)
+            self.assertEqual(rows.all_inner_texts(), ["One", "Two"])
+            self.assertEqual(scraper.copy_section_text(page, scraper.SECTIONS[2]), "")
+            page.locator("#notes").evaluate("el => el.innerHTML = '<p>Real note</p>'")
+            self.assertEqual(scraper.copy_section_text(page, scraper.SECTIONS[2]), "Real note")
+            browser.close()
+
     def test_navigation_export_and_resume(self):
         _, timeout, sync_playwright = scraper.import_playwright()
         with sync_playwright() as playwright, tempfile.TemporaryDirectory() as tmp:
