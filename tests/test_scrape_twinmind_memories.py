@@ -13,12 +13,15 @@ from scrape_twinmind_memories import (
     MEMORY_ITEM_SELECTOR,
     MEMORY_LIST_SELECTOR,
     MemoryRecord,
+    SECTIONS,
     ScraperLogger,
     build_manual_login_command,
     click_memory_item,
     click_memory_target,
+    copy_section_text,
     display_path,
     is_memory_detail_url,
+    main,
     open_log_database,
     open_memory_database,
     parse_args,
@@ -100,7 +103,7 @@ class FakePage:
     def wait_for_timeout(self, timeout):
         self.waited.append(timeout)
 
-    def wait_for_function(self, expression, arg, timeout):
+    def wait_for_function(self, expression, *, arg, timeout):
         if self.wait_for_change_error:
             raise self.wait_for_change_error
         self.waited.append((expression, arg, timeout))
@@ -156,10 +159,10 @@ class FakeMemoryPage:
 
 class ScrapeTwinMindMemoriesTests(unittest.TestCase):
     def test_memory_item_selector_targets_direct_list_items(self):
-        self.assertEqual(
-            MEMORY_ITEM_SELECTOR,
-            f"{MEMORY_LIST_SELECTOR} > li.mb-4",
-        )
+        self.assertTrue(MEMORY_ITEM_SELECTOR.startswith(f"{MEMORY_LIST_SELECTOR} > li:"))
+        self.assertIn(".mb-4", MEMORY_ITEM_SELECTOR)
+        self.assertIn('[data-memory-id]', MEMORY_ITEM_SELECTOR)
+        self.assertIn('[href^="/m/"]', MEMORY_ITEM_SELECTOR)
 
     def test_date_button_selector_is_anchored_to_memory_list(self):
         self.assertIn("size-full", MEMORY_DATE_BUTTON_SELECTOR)
@@ -206,7 +209,36 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
 
     def test_is_memory_detail_url_requires_memory_route(self):
         self.assertTrue(is_memory_detail_url("https://app.twinmind.com/m/abc"))
-        self.assertFalse(is_memory_detail_url("https://app.twinmind.com/"))
+        for url in (
+            "https://app.twinmind.com/",
+            "https://app.twinmind.com/m/",
+            "https://app.twinmind.com/m/?id=1",
+            "https://app.twinmind.com/login?next=/m/abc",
+            "https://app.twinmind.com.example.org/m/abc",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_memory_detail_url(url))
+
+    def test_missing_copy_control_never_reads_unrelated_clipboard_text(self):
+        page = Mock()
+        with (
+            patch("scrape_twinmind_memories.clear_clipboard"),
+            patch("scrape_twinmind_memories.click_first_visible", return_value=False),
+            patch("scrape_twinmind_memories.read_clipboard") as read,
+            patch("scrape_twinmind_memories.fallback_section_text", return_value="panel"),
+        ):
+            self.assertEqual(copy_section_text(page, SECTIONS[0]), "panel")
+        read.assert_not_called()
+
+    def test_cli_reports_login_required_without_traceback(self):
+        err = io.StringIO()
+        with (
+            patch("scrape_twinmind_memories.scrape_memories",
+                  side_effect=RuntimeError("Run --login first.")),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(main(["--limit", "1"]), 1)
+        self.assertIn("--login", err.getvalue())
 
     def test_read_item_key_prefers_memory_link_over_duplicate_visible_text(self):
         first = Mock()
@@ -450,7 +482,7 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
                 return Mock(first=first_target)
             if selector == "button":
                 return Mock(first=second_target)
-            return Mock(first=Mock())
+            return Mock(first=Mock(**{"is_visible.return_value": False}))
 
         item.locator.side_effect = locate
 
@@ -568,7 +600,7 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
 
         page.wait_for_function.assert_called_once()
         args, kwargs = page.wait_for_function.call_args
-        self.assertEqual(args[1], [MEMORY_LIST_SELECTOR, "old memory"])
+        self.assertEqual(kwargs["arg"], [MEMORY_LIST_SELECTOR, "old memory"])
         self.assertEqual(kwargs["timeout"], 10000)
 
     def test_scrape_visible_items_returns_to_list_after_downloaded_skip(self):
@@ -668,6 +700,27 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
         self.assertEqual(rows, [(link,)])
         self.assertEqual(write_markdown.call_count, 1)
         self.assertEqual(page.back_count, 2)
+
+    def test_empty_extraction_stays_retryable(self):
+        link = "https://app.twinmind.com/m/empty"
+        page = FakeMemoryPage([FakeMemoryItem("Empty", "one", link)])
+        written = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            open_memory_database(Path(tmp) / "ledger.db") as database,
+            patch("scrape_twinmind_memories.click_memory_item", side_effect=page.open_memory),
+            patch("scrape_twinmind_memories.read_item_title", return_value="Empty"),
+            patch("scrape_twinmind_memories.read_item_key", return_value="one"),
+            patch("scrape_twinmind_memories.copy_section_text", return_value="  "),
+            redirect_stderr(io.StringIO()),
+            redirect_stdout(io.StringIO()),
+        ):
+            scrape_visible_items(page, database, set(), Path(tmp), False, 1, False, written)
+            self.assertEqual(written, [])
+            self.assertEqual(database.execute(
+                "SELECT successful_download FROM memories WHERE link = ?", (link,)
+            ).fetchone(), (0,))
+            self.assertEqual(list(Path(tmp).glob("*.md")), [])
 
     def test_scrape_visible_items_skips_when_click_does_not_open_memory_detail(self):
         page = FakeMemoryPage(
