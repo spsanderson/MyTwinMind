@@ -16,9 +16,9 @@ import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Set
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 
 LOGIN_URL = "https://app.twinmind.com/login"
@@ -41,6 +41,7 @@ MEMORY_LIST_SELECTOR = (
 )
 # A date header can be collapsed (button only) or contain a list of memories.
 DATE_GROUP_SELECTOR = ":has(> button.w-full.text-left)"
+INLINE_DATE_SELECTOR = f"{MEMORY_LIST_SELECTOR} > li{DATE_GROUP_SELECTOR}"
 MEMORY_ITEM_SELECTOR = (
     f"{MEMORY_LIST_SELECTOR} > li:is(.mb-4, [data-memory-id], :has({MEMORY_LINK_SELECTOR}))"
     f":not({DATE_GROUP_SELECTOR}), "
@@ -52,7 +53,7 @@ MEMORY_CLICK_SELECTORS = (
     MEMORY_CLICK_TARGET_SELECTOR,
     "button",
     "[role='button']",
-    "a",
+    "a:not([href])",
 )
 MEMORY_DATE_BUTTON_SELECTOR = (
     "xpath=//div[contains(concat(' ', normalize-space(@class), ' '), ' size-full ')]"
@@ -79,7 +80,6 @@ class MemoryRecord:
 class ScraperLogger:
     connection: sqlite3.Connection
     debug: bool = False
-    failed_downloads: int = 0
 
     def log(
         self,
@@ -241,29 +241,60 @@ def open_memory_database(database_path: Path) -> Iterator[sqlite3.Connection]:
     """Open the download ledger and create its schema when necessary."""
     database_path = _resolved_path(database_path)
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(database_path)
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS memories (
-            link TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            successful_download INTEGER NOT NULL DEFAULT 0
-                CHECK (successful_download IN (0, 1))
+    with closing(sqlite3.connect(database_path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                link TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                successful_download INTEGER NOT NULL DEFAULT 0
+                    CHECK (successful_download IN (0, 1))
+            )
+            """
         )
-        """
-    )
-    connection.commit()
-    try:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS crawl_queue (link TEXT PRIMARY KEY, title TEXT NOT NULL)"
+        )
+        # Also recover attempts made by versions that only had a download ledger.
+        unfinished = connection.execute(
+            "SELECT link, title FROM memories WHERE successful_download = 0 ORDER BY rowid"
+        )
+        enqueue_memories(connection, unfinished)
         yield connection
-    finally:
-        connection.close()
 
 
 def was_successfully_downloaded(connection: sqlite3.Connection, link: str) -> bool:
-    row = connection.execute(
-        "SELECT successful_download FROM memories WHERE link = ?", (link,)
-    ).fetchone()
-    return bool(row and row[0])
+    canonical = memory_url(link)
+    if not canonical:
+        return bool(connection.execute(
+            "SELECT 1 FROM memories WHERE link = ? AND successful_download = 1", (link,)
+        ).fetchone())
+    # Older ledgers can contain full URLs with a query string or fragment.
+    return bool(connection.execute(
+        """SELECT 1 FROM memories WHERE successful_download = 1
+           AND (link = ? OR link = ? OR link GLOB ? OR link GLOB ?) LIMIT 1""",
+        (canonical, canonical + "/", canonical + "[?#]*", canonical + "/[?#]*"),
+    ).fetchone())
+
+
+def enqueue_memories(
+    connection: sqlite3.Connection, candidates: Iterable[Tuple[str, str]]
+) -> None:
+    """Save discovered links in FIFO order without counting them as attempts."""
+    for url, title in candidates:
+        link = memory_url(url)
+        if link and not was_successfully_downloaded(connection, link):
+            connection.execute(
+                "INSERT OR IGNORE INTO crawl_queue (link, title) VALUES (?, ?)", (link, title)
+            )
+    connection.commit()
+
+
+def pending_memories(connection: sqlite3.Connection) -> List[Tuple[str, str]]:
+    """Snapshot the queue so a failed link cannot immediately retry forever."""
+    return connection.execute(
+        "SELECT link, title FROM crawl_queue ORDER BY rowid"
+    ).fetchall()
 
 
 def record_download(
@@ -283,7 +314,12 @@ def record_download(
         """,
         (link, title, int(successful)),
     )
-    connection.commit()
+    if successful:
+        connection.execute("DELETE FROM crawl_queue WHERE link = ?", (memory_url(link) or link,))
+        connection.commit()
+    else:
+        # Click-only rows reveal their link just before extraction.
+        enqueue_memories(connection, [(link, title)])
 
 
 @contextmanager
@@ -523,7 +559,9 @@ def open_memories(
             click_if_present(page, MEMORIES_BUTTON_SELECTOR, debug, "Memories", logger)
     try:
         listing.wait_for(state="visible", timeout=15000)
-        page.locator(MEMORY_ITEM_SELECTOR).first.wait_for(state="visible", timeout=10000)
+        page.locator(f"{MEMORY_ITEM_SELECTOR}, {INLINE_DATE_SELECTOR}").filter(
+            visible=True
+        ).first.wait_for(state="visible", timeout=10000)
     except timeout_cls as exc:
         raise RuntimeError(
             "No TwinMind memory rows found. Check that Notes contains memories "
@@ -599,8 +637,18 @@ def read_item_key(item, source_index: int) -> str:
         return f"memory-index-{source_index}"
 
 
+def memory_url(url: str) -> str:
+    """Accept one TwinMind memory ID, dropping transient query and fragment data."""
+    path = url.split("#", 1)[0].split("?", 1)[0]
+    if path.startswith("/m/"):
+        path = APP_ORIGIN + path
+    if re.fullmatch(rf"{re.escape(APP_ORIGIN)}/m/[A-Za-z0-9_-]+/?", path):
+        return path.rstrip("/")
+    return ""
+
+
 def is_memory_detail_url(url: str) -> bool:
-    return bool(re.match(rf"{re.escape(APP_ORIGIN)}/m/[^/?#\s]+", url))
+    return url.startswith(APP_ORIGIN + "/m/") and bool(memory_url(url))
 
 
 def wait_for_memory_detail_url(page, timeout_ms: int = 10000) -> str:
@@ -832,6 +880,91 @@ def copy_section_text(
     return fallback
 
 
+@dataclass
+class MemoryCrawler:
+    """One authenticated crawl, shared across dates, scrolls and queued retries."""
+
+    database: sqlite3.Connection
+    output_dir: Path
+    overwrite: bool = False
+    limit: Optional[int] = None
+    debug: bool = False
+    written: List[Path] = field(default_factory=list)
+    logger: Optional[ScraperLogger] = None
+    visited: Set[str] = field(default_factory=set)
+    failures: int = 0
+    skipped: int = 0
+
+    @property
+    def full(self) -> bool:
+        return self.limit is not None and len(self.written) >= self.limit
+
+    def fail(self, event: str, message: str) -> None:
+        self.failures += 1
+        if self.logger:
+            self.logger.warning(event, message)
+        else:
+            print(message, file=sys.stderr)
+
+    def resume(self, page) -> None:
+        """Try pending links once, even if their list rows are no longer visible."""
+        if self.full:
+            return
+        for link, title in pending_memories(self.database):
+            if self.full:
+                break
+            self.visit(page, link, title, navigate=True)
+
+    def should_skip(self, link: str) -> bool:
+        """Check known links before clicking and click-only links after opening."""
+        if link in self.visited:
+            return True
+        if not self.overwrite and was_successfully_downloaded(self.database, link):
+            self.visited.add(link)
+            self.skipped += 1
+            debug_log(self.debug, "Already downloaded.", self.logger, "memory_skip_downloaded")
+            return True
+        return False
+
+    def visit(self, page, url: str, title: str, navigate: bool = False) -> None:
+        """Export the opened memory, or navigate to a pending link first."""
+        link = memory_url(url)
+        if self.full or not link or self.should_skip(link):
+            return
+        self.visited.add(link)
+        index = len(self.visited)
+
+        # Commit before navigation/extraction. A crash leaves this link queued.
+        record_download(self.database, link, title, successful=False)
+        try:
+            if navigate:
+                debug_log(self.debug, "Opening queued memory.", self.logger, "queue_resume")
+                page.goto(link, wait_until="domcontentloaded", timeout=30000)
+                if memory_url(page.url) != link:
+                    raise RuntimeError("Unexpected detail page.")
+            sections = {
+                section.name: copy_section_text(page, section, self.debug, self.logger)
+                for section in SECTIONS
+            }
+            if memory_url(page.url) != link:
+                raise RuntimeError("Detail page changed during extraction.")
+            if not any(text.strip() for text in sections.values()):
+                self.fail("memory_skipped", f"Memory {index} has no section content.")
+                return
+            record = MemoryRecord(title, index, utc_timestamp(), sections)
+            path = write_memory_markdown(record, self.output_dir, overwrite=self.overwrite)
+        except Exception as exc:
+            # A single inaccessible page must not prevent later queued work.
+            self.fail("memory_skipped", f"Skipped memory {index} ({type(exc).__name__}).")
+            return
+        record_download(self.database, link, title, successful=True)
+        self.written.append(path)
+        if self.logger:
+            self.logger.info("memory_written", f"Wrote {path}", memory_link=link, memory_title=title)
+        else:
+            print(f"Wrote {path}", flush=True)
+
+
 def scrape_visible_items(
     page,
     database: sqlite3.Connection,
@@ -842,110 +975,62 @@ def scrape_visible_items(
     debug: bool,
     written: List[Path],
     logger: Optional[ScraperLogger] = None,
+    *,
+    crawler: Optional[MemoryCrawler] = None,
+    rows=None,
 ) -> None:
-    item_locator = page.locator(MEMORY_ITEM_SELECTOR)
-    count = item_locator.count()
-    if logger:
-        logger.info("visible_candidates", f"Found {count} visible memory candidates.")
-    else:
-        debug_log(debug, f"Found {count} visible memory candidates.")
-    opened_links: Set[str] = set()
-    for visible_index in range(count):
-        if limit is not None and len(written) >= limit:
-            return
-        item = page.locator(MEMORY_ITEM_SELECTOR).nth(visible_index)
-        title = read_item_title(item, len(seen) + 1)
-        key = read_item_key(item, len(seen) + 1)
+    crawler = crawler or MemoryCrawler(database, output_dir, overwrite, limit, debug, written, logger)
+    if crawler.full:
+        return
+    items = page.locator(MEMORY_ITEM_SELECTOR) if rows is None else rows
+    count = items.count()
+    debug_log(debug, f"Found {count} memory candidates.", logger, "visible_candidates")
+    candidates = []
+    occurrences: Dict[str, int] = {}
+    for index in range(count):
+        item = items.nth(index)
+        key = read_item_key(item, index + 1)
+        link = ""
+        if key.startswith("href:"):
+            link = memory_url(key[5:])
+            if not link:
+                continue
+        elif key.startswith(("data-id:", "data-memory-id:")):
+            anchor = item.locator(MEMORY_LINK_SELECTOR).first
+            if anchor.count():
+                link = memory_url(anchor.get_attribute("href") or "")
+                if not link:
+                    continue
+        else:
+            # Two click-only rows can have identical visible text in one date.
+            occurrences[key] = occurrences.get(key, 0) + 1
+            key = f"text:{occurrences[key]}:{key}"
         if key in seen:
             continue
         seen.add(key)
-        source_index = len(seen)
+        title = read_item_title(item, index + 1)
+        candidates.append((item, link, title))
+
+    # Persist all known URLs before the first click can replace the list.
+    enqueue_memories(database, ((url, title) for _, url, title in candidates if url))
+    for item, expected, title in candidates:
+        if crawler.full:
+            return
+        if expected and crawler.should_skip(expected):
+            continue
         link = ""
         try:
-            link = click_memory_item(item, page)
-            if not is_memory_detail_url(link):
-                message = f"Skipped memory {source_index}: click did not open a memory detail page."
-                if logger:
-                    logger.failed_downloads += 1
-                    logger.warning(
-                        "memory_detail_not_opened",
-                        message,
-                        memory_title=title,
-                    )
-                else:
-                    print(message, file=sys.stderr)
+            try:
+                link = click_memory_item(item, page)
+            except Exception as exc:
+                crawler.fail("memory_skipped", f"Could not open memory ({type(exc).__name__}).")
                 continue
-            if link in opened_links:
-                message = f"Already visited in this list; skipping {link}"
-                if logger:
-                    logger.info(
-                        "memory_skip_duplicate_link",
-                        message,
-                        memory_link=link,
-                        memory_title=title,
-                    )
-                else:
-                    debug_log(debug, message)
+            if not is_memory_detail_url(link) or (expected and memory_url(link) != expected):
+                crawler.fail("memory_detail_not_opened", "Click did not open the expected memory.")
                 continue
-            opened_links.add(link)
-            if not overwrite and was_successfully_downloaded(database, link):
-                message = f"Already downloaded; skipping {link}"
-                if logger:
-                    logger.info(
-                        "memory_skip_downloaded",
-                        message,
-                        memory_link=link,
-                        memory_title=title,
-                    )
-                else:
-                    debug_log(debug, message)
-                continue
-            # Record the attempt before extraction so interrupted and failed runs
-            # remain eligible to retry next time.
-            record_download(database, link, title, successful=False)
-            sections = {
-                section.name: copy_section_text(page, section, debug, logger)
-                for section in SECTIONS
-            }
-            if not any(text.strip() for text in sections.values()):
-                raise RuntimeError("All memory sections were empty.")
-            record = MemoryRecord(
-                title=title,
-                source_index=source_index,
-                scraped_at=utc_timestamp(),
-                sections=sections,
-            )
-            path = write_memory_markdown(record, output_dir, overwrite=overwrite)
-            record_download(database, link, title, successful=True)
-            written.append(path)
-            message = f"Wrote {path}"
-            if logger:
-                logger.info(
-                    "memory_written",
-                    message,
-                    memory_link=link,
-                    memory_title=title,
-                )
-            else:
-                print(message, flush=True)
-        except Exception as exc:
-            if is_memory_detail_url(link):
-                record_download(database, link, title, successful=False)
-            message = f"Skipped memory {source_index}: {type(exc).__name__}"
-            if isinstance(exc, RuntimeError):
-                message += f" ({exc})"
-            if logger:
-                logger.failed_downloads += 1
-                logger.warning(
-                    "memory_skipped",
-                    message,
-                    memory_link=link or None,
-                    memory_title=title,
-                )
-            else:
-                print(message, file=sys.stderr)
+            crawler.visit(page, link, title)
         finally:
-            if link:
+            if link or is_memory_detail_url(page.url):
                 _restore_memory_list(page, debug, logger)
 
 
@@ -1021,27 +1106,74 @@ def scrape_current_memory_list(
     debug: bool,
     written: List[Path],
     logger: Optional[ScraperLogger] = None,
+    *,
+    crawler: Optional[MemoryCrawler] = None,
 ) -> None:
+    crawler = crawler or MemoryCrawler(database, output_dir, overwrite, limit, debug, written, logger)
     stagnant_rounds = 0
-    while limit is None or len(written) < limit:
+    while not crawler.full:
         before_seen = len(seen)
-        if logger:
-            scrape_visible_items(
-                page, database, seen, output_dir, overwrite, limit, debug, written, logger
-            )
-        else:
-            scrape_visible_items(
-                page, database, seen, output_dir, overwrite, limit, debug, written
-            )
-        if limit is not None and len(written) >= limit:
+        scrape_visible_items(
+            page, database, seen, output_dir, overwrite, limit, debug, written,
+            logger, crawler=crawler,
+        )
+        if crawler.full:
             break
         moved = scroll_memory_list(page, debug, logger)
-        if len(seen) == before_seen:
-            stagnant_rounds += 1
-        else:
-            stagnant_rounds = 0
-        if not moved and stagnant_rounds >= 2:
+        stagnant_rounds = stagnant_rounds + 1 if len(seen) == before_seen and not moved else 0
+        if stagnant_rounds >= 2:
             break
+
+
+def crawl_inline_dates(page, crawler: MemoryCrawler) -> None:
+    """Expand one date at a time, including groups appended as the list scrolls."""
+    groups = page.locator(INLINE_DATE_SELECTOR)
+    seen_rows: Dict[Tuple[str, int], Set[str]] = {}
+    sizes: Dict[Tuple[str, int], int] = {}
+    idle = 0
+    while not crawler.full:
+        # Snapshot only the current headers. Locators resolve again after each back.
+        headers = groups.evaluate_all(
+            """groups => groups.map(g => [
+              g.querySelector(':scope > button').innerText.trim(),
+              g.querySelectorAll(':scope > div > ul > li').length
+            ])"""
+        )
+        occurrences: Dict[str, int] = {}
+        progressed = False
+        for index, (label, count) in enumerate(headers):
+            if crawler.full:
+                return
+            occurrences[label] = occurrences.get(label, 0) + 1
+            key = (label, occurrences[label])
+            if key in sizes and count <= sizes[key]:
+                continue
+            sizes[key] = count
+            seen = seen_rows.setdefault(key, set())
+            before = len(seen)
+            group = groups.nth(index)
+            rows = group.locator(":scope > div > ul > li").filter(visible=True)
+            try:
+                if not rows.count():
+                    click_memory_date(group.locator(":scope > button").first)
+                    rows.first.wait_for(state="visible", timeout=10000)
+                    debug_log(crawler.debug, "Expanded date group.", crawler.logger, "date_expanded")
+                sizes[key] = rows.count()
+            except Exception as exc:
+                crawler.fail("date_skipped", f"Could not expand a date ({type(exc).__name__}).")
+                continue
+            scrape_visible_items(
+                page, crawler.database, seen, crawler.output_dir, crawler.overwrite,
+                crawler.limit, crawler.debug, crawler.written, crawler.logger,
+                crawler=crawler, rows=rows,
+            )
+            progressed |= len(seen) > before
+        if crawler.full:
+            return
+        moved = scroll_memory_list(page, crawler.debug, crawler.logger)
+        idle = idle + 1 if not progressed and not moved else 0
+        if idle >= 2:
+            return
 
 
 def scrape_date_groups(
@@ -1054,7 +1186,13 @@ def scrape_date_groups(
     debug: bool,
     written: List[Path],
     logger: Optional[ScraperLogger] = None,
+    *,
+    crawler: Optional[MemoryCrawler] = None,
 ) -> None:
+    crawler = crawler or MemoryCrawler(database, output_dir, overwrite, limit, debug, written, logger)
+    if page.locator(INLINE_DATE_SELECTOR).count():
+        crawl_inline_dates(page, crawler)
+        return
     date_locator = page.locator(MEMORY_DATE_BUTTON_SELECTOR)
     try:
         date_locator.first.wait_for(state="visible", timeout=3000)
@@ -1065,14 +1203,10 @@ def scrape_date_groups(
             logger,
             event="date_list_missing",
         )
-        if logger:
-            scrape_current_memory_list(
-                page, database, seen, output_dir, overwrite, limit, debug, written, logger
-            )
-        else:
-            scrape_current_memory_list(
-                page, database, seen, output_dir, overwrite, limit, debug, written
-            )
+        scrape_current_memory_list(
+            page, database, seen, output_dir, overwrite, limit, debug, written,
+            logger=logger, crawler=crawler,
+        )
         return
 
     visited_dates: Set[str] = set()
@@ -1120,30 +1254,13 @@ def scrape_date_groups(
             )
             reset_memory_list_scroll(page, debug, logger)
         except Exception as exc:
-            debug_log(
-                debug,
-                f"Skipped memory date {date_key!r}: {exc}",
-                logger,
-                event="date_skipped",
-            )
+            crawler.fail("date_skipped", f"Could not open a date ({type(exc).__name__}).")
             continue
         date_seen: Set[str] = set()
-        if logger:
-            scrape_current_memory_list(
-                page,
-                database,
-                date_seen,
-                output_dir,
-                overwrite,
-                limit,
-                debug,
-                written,
-                logger,
-            )
-        else:
-            scrape_current_memory_list(
-                page, database, date_seen, output_dir, overwrite, limit, debug, written
-            )
+        scrape_current_memory_list(
+            page, database, date_seen, output_dir, overwrite, limit, debug, written,
+            logger=logger, crawler=crawler,
+        )
 
 
 def scrape_memories(
@@ -1198,18 +1315,32 @@ def scrape_memories(
                 except BrowserError:
                     logger.warning("clipboard_permissions", "Could not grant clipboard permissions.")
                 page = context.pages[0] if context.pages else context.new_page()
+                crawler = MemoryCrawler(database, output_dir, overwrite, limit, debug, written, logger)
                 try:
-                    open_memories(page, TimeoutError, debug, logger)
-                    scrape_date_groups(
-                        page, database, seen, output_dir, overwrite, limit, debug, written, logger
-                    )
+                    if pending_memories(database):
+                        ensure_app_session(page, TimeoutError)
+                        crawler.resume(page)
+                    if not crawler.full:
+                        open_memories(page, TimeoutError, debug, logger)
+                        scrape_date_groups(
+                            page, database, seen, output_dir, overwrite, limit, debug, written,
+                            logger, crawler=crawler,
+                        )
+                        # Rows may have disappeared between discovery and clicking.
+                        crawler.resume(page)
                 except BrowserError as exc:
                     raise RuntimeError(
                         "TwinMind navigation failed. Check your connection and rerun with --debug."
                     ) from exc
-        if logger.failed_downloads and not written:
+            logger.info(
+                "crawl_summary",
+                f"Crawl visited {len(crawler.visited)} unique links, wrote {len(written)}, "
+                f"skipped {crawler.skipped} previously downloaded, encountered "
+                f"{crawler.failures} failures and left {len(pending_memories(database))} queued.",
+            )
+        if crawler.failures and not written:
             raise RuntimeError(
-                f"No memories exported. {logger.failed_downloads} attempts failed. "
+                f"No memories exported. {crawler.failures} attempts failed. "
                 "Rerun with --debug to check navigation and section extraction."
             )
         logger.info(

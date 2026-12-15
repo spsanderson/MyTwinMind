@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import scrape_twinmind_memories as scraper
 
@@ -62,6 +63,96 @@ function showTab(tab) {
 
 @unittest.skipUnless(os.environ.get("TWINMIND_BROWSER_TESTS") == "1", "opt-in Chrome test")
 class BrowserTests(unittest.TestCase):
+    def test_crawl_collapsed_dates_and_late_rows_until_exhausted(self):
+        _, timeout, sync_playwright = scraper.import_playwright()
+        html = """
+        <div class="size-full" style="height:65px; overflow:auto"><div><ul id="dates">
+          <li class="mb-4"><button class="w-full text-left">Today</button></li>
+          <li class="mb-4"><button class="w-full text-left">Yesterday</button></li>
+        </ul></div></div>
+        <script>
+        const slugs = [["one", "two"], ["one", "three"], ["four"]];
+        const list = document.querySelector(".size-full");
+        const dates = document.getElementById("dates");
+        list.onscroll = () => {
+          if (dates.children.length === 2) {
+            dates.insertAdjacentHTML("beforeend",
+              '<li class="mb-4"><button class="w-full text-left">Yesterday</button></li>');
+            dates.querySelector("ul").insertAdjacentHTML("beforeend",
+              '<li data-slug="later">Standup</li>');
+          }
+        };
+        dates.onclick = e => {
+          if (e.target.tagName === "BUTTON") {
+            const group = e.target.parentElement;
+            const index = Array.from(dates.children).indexOf(group);
+            const children = slugs[index].map(s =>
+                '<li data-slug="' + s + '" style="height:60px">Standup</li>').join("");
+            setTimeout(() => group.insertAdjacentHTML("beforeend",
+              "<div><ul>" + children + "</ul></div>"), 100);
+          } else {
+            history.pushState({}, "", "/m/" + e.target.dataset.slug);
+            list.hidden = true;
+          }
+        };
+        onpopstate = () => { list.hidden = false; };
+        </script>
+        """
+        with sync_playwright() as playwright, tempfile.TemporaryDirectory() as tmp:
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
+            scraper.open_memories(page, timeout)
+            root = Path(tmp)
+            with (
+                scraper.open_memory_database(root / "queue.db") as db,
+                redirect_stdout(io.StringIO()),
+                patch.object(scraper, "copy_section_text", side_effect=lambda page, *args: page.url),
+            ):
+                written = []
+                scraper.scrape_date_groups(page, db, set(), root, False, None, False, written)
+                self.assertEqual(len(written), 5)
+                self.assertEqual(
+                    {path.read_text(encoding="utf-8").split("/m/")[1].splitlines()[0]
+                     for path in written},
+                    {"one", "two", "three", "four", "later"},
+                )
+                self.assertEqual(scraper.pending_memories(db), [])
+            browser.close()
+
+    def test_limit_leaves_discovered_links_for_a_fresh_browser_page(self):
+        _, _, sync_playwright = scraper.import_playwright()
+        html = """
+          <ul>
+            <li><a href="/m/one">One</a></li>
+            <li><a href="/m/two?from=list">Two</a></li>
+            <li><a href="/m/two#summary">Duplicate</a></li>
+          </ul>
+        """
+        with sync_playwright() as playwright, tempfile.TemporaryDirectory() as tmp:
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            browser_context = browser.new_context()
+            detail = APP.replace('<main hidden id="details">', '<main id="details">')
+            browser_context.route("**/*", lambda route: route.fulfill(
+                content_type="text/html", body=html if route.request.url.endswith("/") else detail
+            ))
+            page = browser_context.new_page()
+            page.goto(scraper.APP_ORIGIN)
+            root = Path(tmp)
+            with scraper.open_memory_database(root / "queue.db") as db, redirect_stdout(io.StringIO()):
+                written = []
+                scraper.scrape_visible_items(page, db, set(), root, False, 1, False, written)
+                self.assertEqual(written, [root / "One.md"])
+                self.assertEqual(scraper.pending_memories(db), [(scraper.APP_ORIGIN + "/m/two", "Two")])
+            page.close()
+            with scraper.open_memory_database(root / "queue.db") as db, redirect_stdout(io.StringIO()):
+                crawler = scraper.MemoryCrawler(db, root, limit=1)
+                crawler.resume(browser_context.new_page())
+                self.assertEqual(crawler.written, [root / "Two.md"])
+                self.assertIn("Transcript/m/two", crawler.written[0].read_text(encoding="utf-8"))
+                self.assertEqual(scraper.pending_memories(db), [])
+            browser.close()
+
     def test_grouped_memories_and_empty_notes(self):
         _, _, sync_playwright = scraper.import_playwright()
         with sync_playwright() as playwright:

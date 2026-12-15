@@ -517,7 +517,7 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
         written = []
         output_dir = Path("memories")
 
-        def scrape_one_date(*args):
+        def scrape_one_date(*args, **kwargs):
             args[-1].append(Path(f"memory-{len(args[-1])}.md"))
 
         with patch(
@@ -548,7 +548,7 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
         page = FakePage(buttons)
         written = []
 
-        def scrape_one_date(*args):
+        def scrape_one_date(*args, **kwargs):
             args[-1].append(Path("memory.md"))
 
         with patch(

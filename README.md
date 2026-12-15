@@ -1,5 +1,5 @@
 # MyTwinMind
-My TwinMind Files
+MyTwinMind crawls your TwinMind Notes library and saves memories as Markdown.
 
 ## TwinMind memory export
 
@@ -57,13 +57,50 @@ Export memories to Markdown:
 python scrape_twinmind_memories.py --output memories
 ```
 
+### How the crawler works
+
+1. **Resume unfinished downloads.** After checking the saved session, the
+   crawler opens pending memory links in discovery order. A failed link remains
+   eligible for the next run. It gets one extraction attempt per run.
+2. **Discover more memories.** Starting from Notes, the crawler expands
+   collapsed dates one at a time and scrolls for older groups. It also supports
+   separate date buttons and flat lists. Crawling stops after two consecutive
+   passes at the bottom without new rows, or when the export limit is reached.
+3. **Queue and deduplicate.** The crawler saves links exposed by the current
+   batch of rows before opening them. Some rows only reveal their URL after a
+   click. Those links are saved as soon as they open. Only TwinMind memory
+   routes under `https://app.twinmind.com/m/` are queued. Query strings,
+   fragments and trailing slashes do not create additional downloads.
+4. **Write and confirm.** One browser processes one memory at a time. The
+   crawler marks the download successful and removes it from the queue in
+   the same SQLite transaction after writing Markdown. The final crawl summary
+   reports visited links, files written, skips, failures and remaining work.
+
+To export in batches, run the same command again with the same ledger and output
+directory. For example, each run below writes up to ten files.
+
+```powershell
+python scrape_twinmind_memories.py --headless --limit 10 --output memories
+```
+
+You can stop with Ctrl+C. The next run retries saved links, then scans the
+list again to find new memories and rows whose links were never revealed.
+The scroll position is not saved. Use `--overwrite` only when you want to
+refresh previously downloaded memories. Identical sanitized titles can then
+write to the same filename.
+
+### Local data
+
 The default `memories/` export directory is ignored by git because exported
 Markdown can contain private TwinMind memory content. Treat exported memories as
 local personal data, not source files.
 
 Each export also maintains `twinmind_memories.db`, a SQLite ledger containing
 the link and title of every attempted memory plus whether its Markdown download
-succeeded. The default ledger is also ignored by git. Successful links are
+succeeded. The `memories` table keeps that history. The `crawl_queue` table
+stores pending links and titles in the same database. The crawler adds this
+table automatically to older ledgers and recovers unfinished memory links.
+The default ledger is also ignored by git. Successful links are
 skipped on later runs, while failed or interrupted downloads remain eligible for
 retry. Use `--database PATH` to put the ledger elsewhere:
 
@@ -178,9 +215,9 @@ Arguments:
 | `--profile-dir PATH` | path | `.auth\twinmind_chrome_profile` | Choose the dedicated Chrome profile used for login and scraping. |
 | `--browser-channel NAME` | text | `chrome` | Choose the Playwright browser channel used for scraping. |
 | `--output PATH` | path | `memories` | Choose where Markdown exports are written. |
-| `--database PATH` | path | `twinmind_memories.db` | Choose the SQLite download ledger path. |
+| `--database PATH` | path | `twinmind_memories.db` | Choose the SQLite download ledger and crawl queue. |
 | `--log-database PATH` | path | `twinmind_logs.db` | Choose the SQLite operational log database path. |
-| `--limit N` | integer | no limit | Export at most `N` memories. Must be positive. |
+| `--limit N` | integer | no limit | Write up to `N` files across retries and new discoveries. Skips and failures do not count. Must be positive. |
 | `--headless` | flag | off | Run the export browser headlessly after login is already saved. |
 | `--overwrite` | flag | off | Reuse an existing Markdown filename for the same sanitized title. |
 | `--debug` | flag | off | Print selector, clipboard, scroll, and fallback details. |
@@ -298,7 +335,10 @@ record = MemoryRecord(
 | `unique_markdown_path` | `output_dir: Path`, `title: str`, `source_index: int`, `overwrite: bool = False` | Pick an export filename, adding `-2`, `-3`, and so on when needed. | `unique_markdown_path(Path("memories"), "Daily Standup", 1)` |
 | `write_memory_markdown` | `record: MemoryRecord`, `output_dir: Path`, `overwrite: bool = False` | Create the output directory and write one Markdown export. | `write_memory_markdown(record, Path("memories"))` |
 | `open_memory_database` | `database_path: Path` | Open the SQLite ledger as a context manager and create its schema. | `with open_memory_database(Path("twinmind_memories.db")) as db: ...` |
-| `was_successfully_downloaded` | `connection: sqlite3.Connection`, `link: str` | Check whether a memory link already has a successful ledger entry. | `was_successfully_downloaded(db, "https://app.twinmind.com/memory/123")` |
+| `was_successfully_downloaded` | `connection: sqlite3.Connection`, `link: str` | Check whether a memory link already has a successful ledger entry. | `was_successfully_downloaded(db, "https://app.twinmind.com/m/123")` |
+| `memory_url` | `url: str` | Normalize a TwinMind memory URL or return an empty string for unsupported routes. | `memory_url("/m/123?from=list")` |
+| `enqueue_memories` | `connection`, `candidates` | Save discovered link and title pairs for a later attempt. | `enqueue_memories(db, [("/m/123", "Team review")])` |
+| `pending_memories` | `connection` | Read pending link and title pairs in queue order. | `pending_memories(db)` |
 | `record_download` | `connection: sqlite3.Connection`, `link: str`, `title: str`, `successful: bool` | Record a failed or successful attempt without downgrading prior successes. | `record_download(db, link, title, successful=True)` |
 | `open_log_database` | `database_path: Path` | Open the SQLite operational log database as a context manager and create its schema. | `with open_log_database(Path("twinmind_logs.db")) as db: ...` |
 | `record_log` | `connection: sqlite3.Connection`, `level: str`, `event: str`, `message: str`, optional memory fields | Record one operational log event. | `record_log(db, "info", "memory_written", "Wrote memory.md")` |
