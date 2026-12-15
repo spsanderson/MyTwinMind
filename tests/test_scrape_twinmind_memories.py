@@ -314,6 +314,13 @@ class ScrapeTwinMindMemoriesTests(unittest.TestCase):
         self.assertIn("## Transcript\n\nTranscript text", markdown)
         self.assertIn("## Notes\n\nNotes text", markdown)
 
+    def test_windows_clipboard_line_breaks_are_written_once(self):
+        record = MemoryRecord("Sample", 1, "now", {"Summary": "One\r\n\r\nTwo"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_memory_markdown(record, Path(tmp))
+            self.assertNotIn(b"\r\r\n", path.read_bytes())
+            self.assertIn("One\n\nTwo", path.read_text(encoding="utf-8"))
+
     def test_write_memory_markdown_creates_one_file(self):
         record = MemoryRecord(
             title="Customer Call",
