@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Set
@@ -30,18 +30,25 @@ DEFAULT_DATABASE_PATH = Path("twinmind_memories.db")
 DEFAULT_LOG_DATABASE_PATH = Path("twinmind_logs.db")
 DEFAULT_BROWSER_CHANNEL = "chrome"
 
-LOGIN_BUTTON_SELECTOR = r".bg-\[\#0b4f75\]"
-GOOGLE_BUTTON_SELECTOR = "button.inline-flex:nth-child(1)"
-HAMBURGER_SELECTOR = ".lucide-menu"
+LOGIN_BUTTON_SELECTOR = 'button:text-is("Sign in"), button:text-is("Continue with Google")'
+HAMBURGER_SELECTOR = 'button[aria-label="Expand sidebar"], .lucide-menu'
+NOTES_SELECTOR = ':text-is("Notes"), :text-is("Memories")'
 MEMORIES_BUTTON_SELECTOR = "div.r-1otgn73:nth-child(2)"
-MEMORY_LIST_SELECTOR = "div.size-full > div:nth-child(1) > ul:nth-child(1)"
-MEMORY_ITEM_SELECTOR = f"{MEMORY_LIST_SELECTOR} > li.mb-4"
+MEMORY_LINK_SELECTOR = f'a:is([href^="/m/"], [href^="{APP_ORIGIN}/m/"])'
+MEMORY_LIST_SELECTOR = (
+    ':is(div.size-full > div:nth-child(1) > ul:nth-child(1), '
+    f'ul:has(> li {MEMORY_LINK_SELECTOR}))'
+)
+MEMORY_ITEM_SELECTOR = (
+    f"{MEMORY_LIST_SELECTOR} > li:is(.mb-4, [data-memory-id], :has({MEMORY_LINK_SELECTOR}))"
+)
 MEMORY_CLICK_TARGET_SELECTOR = "div:nth-child(1) > div:nth-child(2) > div:nth-child(1)"
 MEMORY_CLICK_SELECTORS = (
+    MEMORY_LINK_SELECTOR,
     MEMORY_CLICK_TARGET_SELECTOR,
     "button",
-    "a",
     "[role='button']",
+    "a",
 )
 MEMORY_DATE_BUTTON_SELECTOR = (
     "xpath=//div[contains(concat(' ', normalize-space(@class), ' '), ' size-full ')]"
@@ -68,6 +75,7 @@ class MemoryRecord:
 class ScraperLogger:
     connection: sqlite3.Connection
     debug: bool = False
+    failed_downloads: int = 0
 
     def log(
         self,
@@ -458,18 +466,21 @@ def click_first_visible(locator, timeout_ms: int = 5000) -> bool:
 def ensure_app_session(page, timeout_cls) -> None:
     page.goto(APP_ORIGIN, wait_until="domcontentloaded")
     page.wait_for_timeout(1500)
-    if "/login" in page.url:
+    ready = page.locator(
+        f"{LOGIN_BUTTON_SELECTOR}, {HAMBURGER_SELECTOR}, {NOTES_SELECTOR}, {MEMORY_LIST_SELECTOR}"
+    ).filter(visible=True)
+    try:
+        ready.first.wait_for(state="visible", timeout=12000)
+    except timeout_cls as exc:
+        raise RuntimeError(
+            "Could not find TwinMind navigation. Check the app or rerun with `--login`."
+        ) from exc
+    sign_in = page.locator(LOGIN_BUTTON_SELECTOR).filter(visible=True)
+    if page.url.startswith(LOGIN_URL) or sign_in.count():
         raise RuntimeError(
             "TwinMind session is not authenticated. Run "
             "`python scrape_twinmind_memories.py --login` first."
         )
-    try:
-        page.locator(HAMBURGER_SELECTOR).first.wait_for(state="visible", timeout=12000)
-    except timeout_cls as exc:
-        raise RuntimeError(
-            "Could not find TwinMind navigation after loading the app. "
-            "If your session expired, rerun with `--login`."
-        ) from exc
 
 
 def click_if_present(
@@ -485,7 +496,7 @@ def click_if_present(
             debug_log(debug, f"Clicked {label}: {selector}", logger, event="click")
             return True
     except Exception as exc:
-        debug_log(debug, f"Did not click {label}: {exc}", logger, event="click_skipped")
+        debug_log(debug, f"Did not click {label} ({type(exc).__name__}).", logger, event="click_skipped")
     return False
 
 
@@ -496,15 +507,22 @@ def open_memories(
     logger: Optional[ScraperLogger] = None,
 ) -> None:
     ensure_app_session(page, timeout_cls)
-    click_first_visible(page.locator(HAMBURGER_SELECTOR), timeout_ms=12000)
-    debug_log(
-        debug, f"Clicked hamburger selector {HAMBURGER_SELECTOR}", logger, event="navigation"
-    )
-    click_first_visible(page.locator(MEMORIES_BUTTON_SELECTOR), timeout_ms=12000)
-    debug_log(
-        debug, f"Clicked Memories selector {MEMORIES_BUTTON_SELECTOR}", logger, event="navigation"
-    )
-    page.locator(MEMORY_LIST_SELECTOR).first.wait_for(state="visible", timeout=15000)
+    listing = page.locator(MEMORY_LIST_SELECTOR).first
+    # Playwright also considers an off-screen, collapsed sidebar visible.
+    if not listing.is_visible() or listing.evaluate("el => el.getBoundingClientRect().right <= 0"):
+        click_if_present(page, HAMBURGER_SELECTOR, debug, "sidebar", logger)
+        if not listing.is_visible() and not click_if_present(
+            page, NOTES_SELECTOR, debug, "Notes or Memories", logger
+        ):
+            click_if_present(page, MEMORIES_BUTTON_SELECTOR, debug, "Memories", logger)
+    try:
+        listing.wait_for(state="visible", timeout=15000)
+        page.locator(MEMORY_ITEM_SELECTOR).first.wait_for(state="visible", timeout=10000)
+    except timeout_cls as exc:
+        raise RuntimeError(
+            "No TwinMind memory rows found. Check that Notes contains memories "
+            "and rerun with --debug to check navigation."
+        ) from exc
 
 
 def compact_text(value: str) -> str:
@@ -519,10 +537,13 @@ def candidate_key(text: str, source_index: int) -> str:
 
 
 def read_item_title(item, source_index: int) -> str:
-    selectors = [MEMORY_CLICK_TARGET_SELECTOR, "[role='button']", "div"]
+    selectors = [MEMORY_CLICK_TARGET_SELECTOR, MEMORY_LINK_SELECTOR, "[role='button']", "div"]
     for selector in selectors:
         try:
-            text = item.locator(selector).first.inner_text(timeout=1000)
+            target = item.locator(selector).first
+            if not target.is_visible():
+                continue
+            text = target.inner_text(timeout=1000)
             text = compact_text(text)
             if text:
                 return text[:180]
@@ -548,11 +569,13 @@ def read_item_key(item, source_index: int) -> str:
     attribute_candidates = (
         (None, "data-memory-id"),
         (None, "data-id"),
-        ("a[href]", "href"),
+        (MEMORY_LINK_SELECTOR, "href"),
     )
     for selector, attribute in attribute_candidates:
         try:
             target = item.locator(selector).first if selector else item
+            if selector and not target.count():
+                continue
             value = target.get_attribute(attribute, timeout=1000)
             if attribute == "href" and not (
                 value
@@ -571,7 +594,7 @@ def read_item_key(item, source_index: int) -> str:
 
 
 def is_memory_detail_url(url: str) -> bool:
-    return url.startswith(APP_ORIGIN) and "/m/" in url
+    return bool(re.match(rf"{re.escape(APP_ORIGIN)}/m/[^/?#\s]+", url))
 
 
 def wait_for_memory_detail_url(page, timeout_ms: int = 10000) -> str:
@@ -636,7 +659,7 @@ def click_memory_date(button) -> None:
 
 def _restore_memory_list(page, debug: bool = False, logger: Optional[ScraperLogger] = None) -> None:
     """Return from an opened memory detail view to the memories list."""
-    if "/m/" in page.url:
+    if is_memory_detail_url(page.url):
         try:
             page.go_back(wait_until="domcontentloaded", timeout=5000)
             debug_log(
@@ -686,9 +709,9 @@ def wait_for_memory_list_change(page, previous_content: str) -> None:
     page.wait_for_function(
         """([selector, previous]) => {
             const list = document.querySelector(selector);
-            return list && (list.innerText || "") !== previous;
+            return list && list.innerText.trim() && list.innerText !== previous;
         }""",
-        [MEMORY_LIST_SELECTOR, previous_content],
+        arg=[MEMORY_LIST_SELECTOR, previous_content],
         timeout=10000,
     )
 
@@ -701,36 +724,36 @@ def clear_clipboard(page) -> None:
     page.evaluate("navigator.clipboard.writeText('')")
 
 
-def fallback_section_text(page, tab_selector: str, copy_selector: str) -> str:
+def fallback_section_text(
+    page, tab_selector: str, copy_selector: str, panel_id: Optional[str] = None
+) -> str:
     script = """
-    ([tabSelector, copySelector]) => {
+    ([tabSelector, copySelector, panelId]) => {
       const tab = document.querySelector(tabSelector);
-      const controls = tab && tab.getAttribute("aria-controls");
+      const controls = panelId || tab?.getAttribute("aria-controls");
       const controlledPanel = controls ? document.getElementById(controls) : null;
-      const activePanels = [
-        controlledPanel,
-        document.querySelector('[role="tabpanel"][data-state="active"]'),
-        document.querySelector('[role="tabpanel"]:not([hidden])'),
-        document.querySelector('[data-state="active"]'),
-      ].filter(Boolean);
-      const copy = document.querySelector(copySelector);
-      if (copy) {
-        activePanels.push(copy.closest('[role="tabpanel"]'));
-        activePanels.push(copy.closest("section"));
-        activePanels.push(copy.parentElement && copy.parentElement.parentElement);
+      const visible = el => el && el.getClientRects().length && !el.closest('[hidden]');
+      const panels = [...document.querySelectorAll('[role="tabpanel"]')].filter(visible);
+      const copy = [...document.querySelectorAll(copySelector)].find(visible);
+      const panel = controls ? controlledPanel :
+        panels.find(el => el.dataset.state === "active") ||
+        (panels.length === 1 ? panels[0] : copy?.closest("section"));
+      if (!visible(panel)) return "";
+      // Keep line breaks without copying navigation or hidden controls.
+      function text(node) {
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+        if (node.nodeType !== Node.ELEMENT_NODE ||
+            node.matches('button, nav, aside, svg, [hidden], [aria-hidden=true]')) return "";
+        const style = getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden") return "";
+        if (node.tagName === "BR") return "\\n";
+        const value = Array.from(node.childNodes, text).join("");
+        return style.display === "inline" ? value : value + "\\n";
       }
-      activePanels.push(document.body);
-      for (const node of activePanels) {
-        if (!node) continue;
-        const clone = node.cloneNode(true);
-        clone.querySelectorAll("button, nav, aside, svg").forEach((el) => el.remove());
-        const text = (clone.innerText || clone.textContent || "").trim();
-        if (text) return text;
-      }
-      return "";
+      return text(panel).trim();
     }
     """
-    return page.evaluate(script, [tab_selector, copy_selector]).strip()
+    return page.evaluate(script, [tab_selector, copy_selector, panel_id]).strip()
 
 
 def copy_section_text(
@@ -739,50 +762,55 @@ def copy_section_text(
     debug: bool = False,
     logger: Optional[ScraperLogger] = None,
 ) -> str:
-    page.locator(section.tab_selector).first.click(timeout=8000)
+    tab = page.locator(section.tab_selector).or_(
+        page.get_by_role("tab", name=section.name, exact=True)
+    ).filter(visible=True).first
+    debug_log(debug, f"Opening {section.name} tab.", logger, event="section_open")
+    tab.click(timeout=8000)
     page.wait_for_timeout(500)
-    stale = ""
+    panel_id = tab.get_attribute("aria-controls")
+    scope = page.locator('[role="tabpanel"]').filter(visible=True)
+    if panel_id:
+        scope = page.locator(f'[id="{panel_id}"]')
+        # A valid but empty Notes panel may have zero height.
+        scope.first.wait_for(state="attached", timeout=5000)
+    if scope.count() == 1:
+        copy = scope.get_by_role("button", name=re.compile(rf"^copy( {section.name})?$", re.I))
+        if not copy.count():
+            copy = scope.locator(section.copy_selector)
+    else:
+        # A generic Copy button elsewhere on the page may belong to another note.
+        copy = page.get_by_role("button", name=f"Copy {section.name}", exact=True)
+        if not copy.count():
+            copy = page.locator("main, section").locator(section.copy_selector)
     try:
-        clear_clipboard(page)
-    except Exception as exc:
+        if copy.count():
+            clear_clipboard(page)
+            if click_first_visible(copy, timeout_ms=3000):
+                page.wait_for_timeout(600)
+                copied = read_clipboard(page).strip()
+                if copied:
+                    debug_log(
+                        debug,
+                        f"Copied {section.name} via clipboard ({len(copied)} chars).",
+                        logger,
+                        event="section_copied",
+                    )
+                    return copied
         debug_log(
             debug,
-            f"Could not clear clipboard before {section.name}: {exc}",
-            logger,
-            event="clipboard_clear_failed",
-        )
-        try:
-            stale = read_clipboard(page)
-        except Exception:
-            stale = ""
-    try:
-        click_first_visible(page.locator(section.copy_selector), timeout_ms=8000)
-        page.wait_for_timeout(600)
-        copied = read_clipboard(page).strip()
-        if copied and copied != stale:
-            debug_log(
-                debug,
-                f"Copied {section.name} via clipboard ({len(copied)} chars).",
-                logger,
-                event="section_copied",
-            )
-            return copied
-        if copied and not stale:
-            return copied
-        debug_log(
-            debug,
-            f"Clipboard was empty or stale for {section.name}; using fallback.",
+            f"No clipboard copy for {section.name}. Using section text.",
             logger,
             event="clipboard_fallback",
         )
     except Exception as exc:
         debug_log(
             debug,
-            f"Clipboard copy failed for {section.name}: {exc}",
+            f"Clipboard copy failed for {section.name} ({type(exc).__name__}).",
             logger,
             event="clipboard_copy_failed",
         )
-    fallback = fallback_section_text(page, section.tab_selector, section.copy_selector)
+    fallback = fallback_section_text(page, section.tab_selector, section.copy_selector, panel_id)
     debug_log(
         debug,
         f"Fallback captured {section.name} ({len(fallback)} chars).",
@@ -824,12 +852,12 @@ def scrape_visible_items(
         try:
             link = click_memory_item(item, page)
             if not is_memory_detail_url(link):
-                message = f"Skipped memory {source_index} ({title!r}): click did not open a memory detail page ({link})"
+                message = f"Skipped memory {source_index}: click did not open a memory detail page."
                 if logger:
+                    logger.failed_downloads += 1
                     logger.warning(
                         "memory_detail_not_opened",
                         message,
-                        memory_link=link or None,
                         memory_title=title,
                     )
                 else:
@@ -867,6 +895,8 @@ def scrape_visible_items(
                 section.name: copy_section_text(page, section, debug, logger)
                 for section in SECTIONS
             }
+            if not any(text.strip() for text in sections.values()):
+                raise RuntimeError("All memory sections were empty.")
             record = MemoryRecord(
                 title=title,
                 source_index=source_index,
@@ -887,10 +917,13 @@ def scrape_visible_items(
             else:
                 print(message, flush=True)
         except Exception as exc:
-            if link:
+            if is_memory_detail_url(link):
                 record_download(database, link, title, successful=False)
-            message = f"Skipped memory {source_index} ({title!r}): {exc}"
+            message = f"Skipped memory {source_index}: {type(exc).__name__}"
+            if isinstance(exc, RuntimeError):
+                message += f" ({exc})"
             if logger:
+                logger.failed_downloads += 1
                 logger.warning(
                     "memory_skipped",
                     message,
@@ -904,18 +937,24 @@ def scrape_visible_items(
                 _restore_memory_list(page, debug, logger)
 
 
-def scroll_memory_list(
-    page, debug: bool = False, logger: Optional[ScraperLogger] = None
-) -> bool:
+def _move_memory_list(page, reset: bool) -> dict:
+    """Scroll the list or its nearest scrolling container."""
     script = """
-    (selector) => {
-      const list = document.querySelector(selector);
+    ([selector, reset]) => {
+      let list = document.querySelector(selector);
       if (!list) return { moved: false, reason: "missing-list" };
+      for (let node = list; node && node !== document.body; node = node.parentElement) {
+        if (node.scrollHeight > node.clientHeight &&
+            /auto|scroll/.test(getComputedStyle(node).overflowY)) {
+          list = node;
+          break;
+        }
+      }
       const before = list.scrollTop;
       const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
-      list.scrollTop = Math.min(maxTop, before + Math.max(250, list.clientHeight * 0.85));
+      list.scrollTop = reset ? 0 : Math.min(maxTop, before + list.clientHeight * 0.85);
       return {
-        moved: list.scrollTop > before,
+        moved: list.scrollTop !== before,
         before,
         after: list.scrollTop,
         maxTop,
@@ -924,7 +963,13 @@ def scroll_memory_list(
       };
     }
     """
-    result = page.evaluate(script, MEMORY_LIST_SELECTOR)
+    return page.evaluate(script, [MEMORY_LIST_SELECTOR, reset])
+
+
+def scroll_memory_list(
+    page, debug: bool = False, logger: Optional[ScraperLogger] = None
+) -> bool:
+    result = _move_memory_list(page, reset=False)
     debug_log(debug, f"Scroll result: {result}", logger, event="scroll")
     if result.get("moved"):
         page.wait_for_timeout(900)
@@ -937,16 +982,8 @@ def scroll_memory_list(
 def reset_memory_list_scroll(
     page, debug: bool = False, logger: Optional[ScraperLogger] = None
 ) -> None:
-    script = """
-    (selector) => {
-      const list = document.querySelector(selector);
-      if (!list) return false;
-      list.scrollTop = 0;
-      return true;
-    }
-    """
     try:
-        did_reset = page.evaluate(script, MEMORY_LIST_SELECTOR)
+        did_reset = _move_memory_list(page, reset=True)
         debug_log(
             debug,
             f"Reset memory list scroll: {did_reset}",
@@ -1128,30 +1165,41 @@ def scrape_memories(
             )
             logger.warning("missing_profile", message)
             raise SystemExit(1)
-        _, TimeoutError, sync_playwright = import_playwright()
+        BrowserError, TimeoutError, sync_playwright = import_playwright()
         with open_memory_database(database_path) as database, sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel=browser_channel,
-                headless=headless,
+            try:
+                context = playwright.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_dir.resolve()),
+                    channel=browser_channel,
+                    headless=headless,
+                )
+            except BrowserError as exc:
+                raise RuntimeError(
+                    "Could not start the browser. Check --browser-channel and close "
+                    "any Chrome window using the dedicated TwinMind profile."
+                ) from exc
+            with closing(context):
+                try:
+                    context.grant_permissions(
+                        ["clipboard-read", "clipboard-write"], origin=APP_ORIGIN
+                    )
+                except BrowserError:
+                    logger.warning("clipboard_permissions", "Could not grant clipboard permissions.")
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    open_memories(page, TimeoutError, debug, logger)
+                    scrape_date_groups(
+                        page, database, seen, output_dir, overwrite, limit, debug, written, logger
+                    )
+                except BrowserError as exc:
+                    raise RuntimeError(
+                        "TwinMind navigation failed. Check your connection and rerun with --debug."
+                    ) from exc
+        if logger.failed_downloads and not written:
+            raise RuntimeError(
+                f"No memories exported. {logger.failed_downloads} attempts failed. "
+                "Rerun with --debug to check navigation and section extraction."
             )
-            context.grant_permissions(
-                ["clipboard-read", "clipboard-write"], origin=APP_ORIGIN
-            )
-            page = context.pages[0] if context.pages else context.new_page()
-            open_memories(page, TimeoutError, debug, logger)
-            scrape_date_groups(
-                page,
-                database,
-                seen,
-                output_dir,
-                overwrite,
-                limit,
-                debug,
-                written,
-                logger,
-            )
-            context.close()
         logger.info(
             "export_complete", f"Exported {len(written)} TwinMind memories to {output_dir}"
         )
@@ -1216,17 +1264,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             logger = ScraperLogger(log_database, debug=args.debug)
             save_login_state(args.profile_dir, debug=args.debug, logger=logger)
         return 0
-    written = scrape_memories(
-        profile_dir=args.profile_dir,
-        output_dir=args.output,
-        limit=args.limit,
-        headless=args.headless,
-        overwrite=args.overwrite,
-        debug=args.debug,
-        browser_channel=args.browser_channel,
-        database_path=args.database,
-        log_database_path=args.log_database,
-    )
+    try:
+        scrape_memories(
+            profile_dir=args.profile_dir,
+            output_dir=args.output,
+            limit=args.limit,
+            headless=args.headless,
+            overwrite=args.overwrite,
+            debug=args.debug,
+            browser_channel=args.browser_channel,
+            database_path=args.database,
+            log_database_path=args.log_database,
+        )
+    except RuntimeError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
